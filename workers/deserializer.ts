@@ -760,24 +760,24 @@ export default class MainDSWorker extends HyperionWorker {
         return [abiStatus, resultType, valid_from, valid_until];
     }
 
+    /**
+     * Whether verifyLocalType found no loadable ABI with `table` of `code` for the ABI version that covers `block`.
+     */
+    isTableAutoBlacklisted(code: string, table: string, block: number): boolean {
+        const entries = this.autoBlacklist.get(code);
+        if (!entries) {
+            return false;
+        }
+        return entries.some(v => v.field === "table" && v.type === table && v.block <= block &&
+            (v.valid_until > block || v.valid_until === 0));
+    }
+
     async processContractRowNative(row, block) {
 
         // check dynamic blacklist
-        if (this.autoBlacklist.has(row.code)) {
-            const info = this.autoBlacklist.get(row.code).find(v => {
-                if (v.field === "table" && v.type === row.table) {
-                    if (v.block <= block) {
-                        if (v.valid_until > block || v.valid_until === 0) {
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            });
-            if (info) {
-                row['_blacklisted'] = true;
-                return row;
-            }
+        if (this.isTableAutoBlacklisted(row.code, row.table, block)) {
+            row['_blacklisted'] = true;
+            return row;
         }
 
         const [_status, tableType, validFrom, validUntil] = await this.verifyLocalType(row['code'], row['table'], block, "table");
@@ -797,6 +797,23 @@ export default class MainDSWorker extends HyperionWorker {
             }
         }
         return await this.processContractRow(row, block, validFrom, validUntil);
+    }
+
+    /**
+     * Decodes the value of a contract_row_kv delta with the struct of `table`. When abieos does not hold
+     * the table yet (a cold cache after a restart), the contract's ABI valid at `block` is loaded first,
+     * as processContractRowNative does for contract_row deltas.
+     * @returns the decoded row, or null when no ABI with the table can be loaded
+     */
+    async decodeKvRowValue(code: string, table: string, value: string, block: number): Promise<any> {
+        if (this.isTableAutoBlacklisted(code, table, block)) {
+            return null;
+        }
+        const [abiLoaded, tableType] = await this.verifyLocalType(code, table, block, "table");
+        if (!abiLoaded) {
+            return null;
+        }
+        return this.abieos.hexToJson(code, tableType, value);
     }
 
     async getAbiFromHeadBlock(code) {
@@ -1648,8 +1665,11 @@ export default class MainDSWorker extends HyperionWorker {
                             // in `data` to match the legacy contract_row layout that
                             // downstream handlers (e.g. *:accounts) read from.
                             try {
-                                payload['data'] = this.abieos.hexToJson(payload.code, kvTable.type, payload.value);
-                                delete payload.value;
+                                const data = await this.decodeKvRowValue(payload.code, kvTable.name, payload.value, block_num);
+                                if (data) {
+                                    payload['data'] = data;
+                                    delete payload.value;
+                                }
                             } catch (e) {
                                 debugLog('KV value deserialization failed:', e);
                             }

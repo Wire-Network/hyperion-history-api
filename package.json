@@ -10,6 +10,7 @@
     "tsc": "tsc",
     "build": "tsc",
     "build:watch": "tsc --watch",
+    "test": "tsc && node --test workers/deserializer.test.js",
     "postinstall": "npm run build && npm run fix-permissions",
     "fix-permissions": "node scripts/fix-permissions.js"
   },
