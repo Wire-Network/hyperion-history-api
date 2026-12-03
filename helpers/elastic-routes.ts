@@ -59,13 +59,23 @@ function buildBlockBulk(payloads, messageMap: MMap, maxBlockCb: MaxBlockCb, rout
     });
 }
 
+/**
+ * Elasticsearch `_id` of a delta document: the block number, then a sha256 of the row's identity (code, scope,
+ * table, primary_key). A KV row's primary_key is its whole key in hex, up to 1024 characters, and an `_id` may be
+ * at most 512 bytes.
+ */
+export function deltaDocumentId(delta: { block_num: number, code: string, scope: string, table: string, primary_key: string }): string {
+    const identity = JSON.stringify([delta.code, delta.scope, delta.table, delta.primary_key]);
+    return `${delta.block_num}-${createHash('sha256').update(identity).digest('hex')}`;
+}
+
 function buildDeltaBulk(payloads, messageMap: MMap, maxBlockCb: MaxBlockCb, routerFunc: routerFunction, indexName: string) {
     let maxBlock = 0;
     const flat_map = flatMap(payloads, (payload, b) => {
         if (maxBlock < b.block_num) {
             maxBlock = b.block_num;
         }
-        const id = `${b.block_num}-${b.code}-${b.scope}-${b.table}-${b.primary_key}`;
+        const id = deltaDocumentId(b);
         messageMap.set(id, _.omit(payload, ['content']));
         return [{
             index: {
