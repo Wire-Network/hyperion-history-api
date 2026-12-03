@@ -127,3 +127,41 @@ test("a KV row of a table no loadable ABI has stays undecoded, and later rows sk
     assert.equal(await worker.decodeKvRowValue(tokenContract, accountsTable, accountRowHex, rowBlock + 1), null);
     assert.equal(worker.savedAbiLookups, lookups);
 });
+
+test("a restarted worker decodes a KV row with a slug_name field", async () => {
+    const slugAbi = {
+        ...tokenAbi,
+        structs: [{
+            name: "account",
+            base: "",
+            fields: [{name: "balance", type: "asset"}, {name: "chain_code", type: "slug_name"}]
+        }]
+    };
+    const worker = restartedWorker(slugAbi);
+    const ethHex = "0000000042150000"; // "ETH" as fc::slug_name packs it
+
+    const data = await worker.decodeKvRowValue(tokenContract, accountsTable, accountRowHex + ethHex, rowBlock);
+
+    assert.deepEqual(data, {balance: "1.0000 WIRE", chain_code: "ETH"});
+});
+
+test("a KV key decodes slug_name parts as fc::slug_name spells them", () => {
+    const worker = Object.create(MainDSWorker.prototype);
+    // sysio.opreg dellog key: chain_code ETH, account alice, ts_ms 7, log_id 9, each big-endian
+    const key = "0000154200000000" + "345c850000000000" + "0000000000000007" + "0000000000000009";
+
+    const decoded = worker.decodeBEKey(key, ["chain_code", "account", "ts_ms", "log_id"],
+        ["slug_name", "name", "uint64", "uint64"]);
+
+    assert.deepEqual(decoded, {chain_code: "ETH", account: "alice", ts_ms: "7", log_id: "9"});
+});
+
+test("a slug_name key with no canonical spelling renders as fc::slug_name renders it", () => {
+    const worker = Object.create(MainDSWorker.prototype);
+    const render = (hex: string) => worker.decodeSlugNameBE(Buffer.from(hex, "hex"), 0);
+
+    assert.equal(render("0000040000000000"), "A");      // "A", then nothing: symbol 0 ends the spelling
+    assert.equal(render("0000040080000000"), "A");      // a symbol after a symbol 0 is not read
+    assert.equal(render("0000000000000001"), "");       // leading symbol slot empty
+    assert.equal(render("0000a00000000000"), "\0");     // symbol value past the alphabet
+});

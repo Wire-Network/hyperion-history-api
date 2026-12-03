@@ -1162,6 +1162,23 @@ export default class MainDSWorker extends HyperionWorker {
         return name.replace(/\.+$/, '') || '.';
     }
 
+    // Decode 8 big-endian bytes at offset to a wire-sysio slug_name spelling: up to 8 symbols of 6 bits, the first
+    // in bits 42-47, ending at the first symbol 0. A symbol value past the alphabet renders as '\0', as in
+    // fc::slug_name::to_string().
+    decodeSlugNameBE(buf: Buffer, offset: number): string {
+        const alphabet = '\0ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_';
+        const raw = buf.readBigUInt64BE(offset);
+        let spelling = '';
+        for (let i = 0; i < 8; i++) {
+            const symbol = Number((raw >> BigInt(42 - 6 * i)) & 0x3Fn);
+            if (symbol === 0) {
+                break;
+            }
+            spelling += symbol < alphabet.length ? alphabet[symbol] : alphabet[0];
+        }
+        return spelling;
+    }
+
     // Decode big-endian KV key bytes using key_names/key_types from contract ABI.
     // Matches the encoding produced by CDT's be_key_stream:
     //   - Unsigned integers: big-endian
@@ -1214,6 +1231,8 @@ export default class MainDSWorker extends HyperionWorker {
                 }
                 case 'name':
                     result[name] = this.decodeEosioNameBE(buf, offset); offset += 8; break;
+                case 'slug_name':
+                    result[name] = this.decodeSlugNameBE(buf, offset); offset += 8; break;
                 case 'uint128': {
                     const hi = buf.readBigUInt64BE(offset);
                     const lo = buf.readBigUInt64BE(offset + 8);
