@@ -247,6 +247,26 @@ test("KV rows whose keys share their first part keep distinct primary keys", asy
     assert.deepEqual(ethWire.data, {decimals: 8});
 });
 
+test("a delta of a row with a 256- or 512-byte key gets a document id within the Elasticsearch limit", async () => {
+    const {deltaDocumentId} = await import("../helpers/elastic-routes");
+    const maxIdBytes = 512;
+    // wire-sysio's default and hard maximum KV primary key sizes, in bytes
+    const defaultMaxKey = "ab".repeat(256);
+    const hardMaxKey = "ab".repeat(512);
+    const worker = restartedWorker([]);
+    const payload: any = {code: tokenContract, table_id: 1, key: defaultMaxKey, value: ""};
+    await worker.resolveKvRow(payload, 123456789);
+    const delta = {block_num: 123456789, code: payload.code, scope: "", table: "", primary_key: payload.primary_key};
+
+    const id = deltaDocumentId(delta);
+
+    assert.equal(delta.primary_key, defaultMaxKey);
+    assert.ok(Buffer.byteLength(id) <= maxIdBytes, `${Buffer.byteLength(id)} bytes`);
+    assert.ok(Buffer.byteLength(deltaDocumentId({...delta, primary_key: hardMaxKey})) <= maxIdBytes);
+    assert.equal(deltaDocumentId({...delta}), id);
+    assert.notEqual(deltaDocumentId({...delta, primary_key: "ab".repeat(255) + "ac"}), id);
+});
+
 test("a KV key decodes slug_name parts as fc::slug_name spells them", () => {
     const worker = Object.create(MainDSWorker.prototype);
     // sysio.opreg dellog key: chain_code ETH, account alice, ts_ms 7, log_id 9, each big-endian
