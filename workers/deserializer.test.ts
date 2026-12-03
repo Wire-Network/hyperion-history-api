@@ -161,6 +161,7 @@ test("a restarted worker resolves a KV row with the ABI saved for its block", as
 
     assert.equal(payload.table, accountsTable);
     assert.equal(payload.scope, "alice");
+    assert.equal(payload.primary_key, accountsKeyHex);
     assert.deepEqual(payload.data, {balance: "1.0000 WIRE"});
 });
 
@@ -201,20 +202,49 @@ test("KV rows in the activation block of an ABI that does not load look it up on
 });
 
 test("a restarted worker decodes a KV row with a slug_name field", async () => {
-    const slugAbi = {
-        ...tokenAbi,
-        structs: [{
-            name: "account",
-            base: "",
-            fields: [{name: "balance", type: "asset"}, {name: "chain_code", type: "slug_name"}]
-        }]
-    };
-    const worker = restartedWorker(slugAbi);
+    const worker = restartedWorker([
+        savedAbi(5, tokenAbi([{name: "balance", type: "asset"}, {name: "chain_code", type: "slug_name"}]))
+    ]);
     const ethHex = "0000000042150000"; // "ETH" as fc::slug_name packs it
 
-    const data = await worker.decodeKvRowValue(tokenContract, accountsTable, accountRowHex + ethHex, rowBlock);
+    const payload: any = accountsRow(balanceRowHex + ethHex);
+    await worker.resolveKvRow(payload, 10);
 
-    assert.deepEqual(data, {balance: "1.0000 WIRE", chain_code: "ETH"});
+    assert.deepEqual(payload.data, {balance: "1.0000 WIRE", chain_code: "ETH"});
+});
+
+test("KV rows whose keys share their first part keep distinct primary keys", async () => {
+    // sysio.tokens chaintokens rows (ETH, WIRE) and (ETH, USDC); each slug_name key part is big-endian
+    const tokensContract = "sysio.tokens";
+    const chaintokensTableId = 33655;
+    const abi = {
+        ...tokenAbi([{name: "decimals", type: "uint8"}]),
+        tables: [{
+            name: "chaintokens",
+            index_type: "i64",
+            key_names: ["chain_code", "token_code"],
+            key_types: ["slug_name", "slug_name"],
+            type: "account",
+            table_id: chaintokensTableId,
+            secondary_indexes: []
+        }]
+    };
+    const worker = restartedWorker([{...savedAbi(5, abi), account: tokensContract}]);
+    const eth = "0000154200000000", wire = "00005c9485000000", usdc = "0000553103000000";
+    const resolve = async (key: string) => {
+        const payload: any = {code: tokensContract, table_id: chaintokensTableId, key, value: "08"};
+        await worker.resolveKvRow(payload, 10);
+        return payload;
+    };
+
+    const ethWire = await resolve(eth + wire);
+    const ethUsdc = await resolve(eth + usdc);
+
+    assert.deepEqual(ethWire.kv_key, {chain_code: "ETH", token_code: "WIRE"});
+    assert.deepEqual(ethUsdc.kv_key, {chain_code: "ETH", token_code: "USDC"});
+    assert.equal(ethWire.primary_key, eth + wire);
+    assert.equal(ethUsdc.primary_key, eth + usdc);
+    assert.deepEqual(ethWire.data, {decimals: 8});
 });
 
 test("a KV key decodes slug_name parts as fc::slug_name spells them", () => {

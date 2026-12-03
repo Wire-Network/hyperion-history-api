@@ -840,9 +840,12 @@ export default class MainDSWorker extends HyperionWorker {
     /**
      * Resolves a contract_row_kv delta with the contract's ABI saved for `block_num`, or the head ABI when none is
      * saved: the table whose table_id matches, its key, and its value, all from that one ABI version. Sets
-     * `table`, `kv_key`, `scope`, `primary_key` and `data` on `payload` as far as they resolve.
+     * `table`, `kv_key`, `scope` and `data` on `payload` as far as they resolve. `primary_key` is the whole
+     * encoded key in hex, the row's identity: a key can have several parts after `scope`, and none of them alone
+     * is unique.
      */
     async resolveKvRow(payload, block_num: number) {
+        payload['primary_key'] = payload.key || '';
         let kvTable = null;
         let savedAbi = await this.fetchAbiHexAtBlockElastic(payload.code, block_num, true);
         if (!savedAbi) {
@@ -859,34 +862,16 @@ export default class MainDSWorker extends HyperionWorker {
                 // table-routed handlers in processTableDelta() to fire.
                 payload['table'] = kvTable.name;
 
-                // Decode the full primary key — for scoped tables this is
-                // [scope:8B BE][pk encoded] and the leading field will be
-                // 'scope'. We expose the leading field as `primary_key` for
-                // index compatibility with the legacy contract_row path.
+                // Decode the key parts. For scoped tables the key is [scope:8B BE][rest] and the leading
+                // field is 'scope', which is mirrored into payload.scope so handlers that index by scope
+                // (e.g. *:accounts -> ES doc.scope) keep working as on the legacy contract_row path.
                 const keyHex = payload.key || '';
                 if (keyHex.length > 0 && kvTable.key_names && kvTable.key_names.length > 0) {
                     try {
                         const keyData = this.decodeBEKey(keyHex, kvTable.key_names, kvTable.key_types);
                         payload['kv_key'] = keyData;
-                        // For scoped tables key_names[0] === 'scope'; mirror
-                        // it into payload.scope so handlers that index by
-                        // scope (e.g. *:accounts → ES doc.scope) keep working
-                        // identically to the legacy contract_row path.
                         if (kvTable.key_names[0] === 'scope' && keyData['scope'] !== undefined) {
                             payload['scope'] = String(keyData['scope']);
-                            // primary_key is the next field after scope.
-                            if (kvTable.key_names.length > 1) {
-                                const pkField = kvTable.key_names[1];
-                                if (keyData[pkField] !== undefined) {
-                                    payload['primary_key'] = String(keyData[pkField]);
-                                }
-                            }
-                        } else {
-                            // Unscoped table: first field is the primary key.
-                            const firstField = kvTable.key_names[0];
-                            if (keyData[firstField] !== undefined) {
-                                payload['primary_key'] = String(keyData[firstField]);
-                            }
                         }
                     } catch (e) {
                         debugLog('BE key decode failed:', e);
