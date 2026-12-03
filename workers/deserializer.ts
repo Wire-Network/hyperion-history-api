@@ -165,7 +165,9 @@ export default class MainDSWorker extends HyperionWorker {
             case 'update_abi': {
                 if (msg.abi) {
                     if (msg.abi.abi_hex) {
-                        this.abieos.loadAbiHex(msg.abi.account, msg.abi.abi_hex);
+                        if (this.abieos.loadAbiHex(msg.abi.account, msg.abi.abi_hex)) {
+                            this.setAbiVersion(msg.abi.account, msg.abi.block);
+                        }
                         hLog(`Worker ${process.env.worker_id} updated the abi for ${msg.abi.account}`);
                     }
                 }
@@ -660,6 +662,8 @@ export default class MainDSWorker extends HyperionWorker {
             });
             const results = queryResult.body.hits.hits;
             if (results.length > 0) {
+                // The next version is the first set strictly after the selected one. A version set in
+                // `last_block` itself is the selected one, not the next.
                 const nextRefResponse: ApiResponse = await this.client.search({
                     index: `${this.chain}-abi-*`,
                     body: {
@@ -668,7 +672,7 @@ export default class MainDSWorker extends HyperionWorker {
                             bool: {
                                 must: [
                                     {term: {account: contract_name}},
-                                    {range: {block: {gte: last_block}}}
+                                    {range: {block: {gt: results[0]._source.block}}}
                                 ]
                             }
                         },
@@ -760,24 +764,24 @@ export default class MainDSWorker extends HyperionWorker {
         return [abiStatus, resultType, valid_from, valid_until];
     }
 
+    /**
+     * Whether verifyLocalType found no loadable ABI with `table` of `code` for the ABI version that covers `block`.
+     */
+    isTableAutoBlacklisted(code: string, table: string, block: number): boolean {
+        const entries = this.autoBlacklist.get(code);
+        if (!entries) {
+            return false;
+        }
+        return entries.some(v => v.field === "table" && v.type === table && v.block <= block &&
+            (v.valid_until > block || v.valid_until === 0));
+    }
+
     async processContractRowNative(row, block) {
 
         // check dynamic blacklist
-        if (this.autoBlacklist.has(row.code)) {
-            const info = this.autoBlacklist.get(row.code).find(v => {
-                if (v.field === "table" && v.type === row.table) {
-                    if (v.block <= block) {
-                        if (v.valid_until > block || v.valid_until === 0) {
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            });
-            if (info) {
-                row['_blacklisted'] = true;
-                return row;
-            }
+        if (this.isTableAutoBlacklisted(row.code, row.table, block)) {
+            row['_blacklisted'] = true;
+            return row;
         }
 
         const [_status, tableType, validFrom, validUntil] = await this.verifyLocalType(row['code'], row['table'], block, "table");
@@ -799,6 +803,113 @@ export default class MainDSWorker extends HyperionWorker {
         return await this.processContractRow(row, block, validFrom, validUntil);
     }
 
+    /**
+     * Decodes the value of a contract_row_kv delta with the struct of `table` in the ABI version saved at
+     * `abiBlock`, the version the row's key was resolved with. abieos is reloaded with that version when it holds
+     * another one or none (a cold cache after a restart). When that version does not load, the row stays
+     * undecoded and the table is auto-blacklisted until the next version. Without `abiBlock` (no saved ABI, so
+     * the key was resolved with the head ABI), abieos is moved off any saved version to the head ABI, and the
+     * table is looked up as contract_row does.
+     * @returns the decoded row, or null when it cannot be decoded with the selected ABI version
+     */
+    async decodeKvRowValue(code: string, table: string, value: string, block: number, abiBlock?: number): Promise<any> {
+        if (this.isTableAutoBlacklisted(code, table, block)) {
+            return null;
+        }
+        if (abiBlock === undefined || abiBlock === null) {
+            if (this.abiVersions.has(code) && !(await this.loadCurrentAbiHex(code))) {
+                return null;
+            }
+        } else if (this.abiVersions.get(code) !== abiBlock) {
+            const saved = await this.fetchAbiHexAtBlockElastic(code, block, false);
+            if (!saved || saved.block !== abiBlock || !saved.abi_hex) {
+                return null;
+            }
+            if (!this.loadAbiHex(code, saved.block, saved.abi_hex)) {
+                this.registerAutoBlacklist(code, "table", table, saved.block, saved.valid_until);
+                return null;
+            }
+        }
+        const [abiLoaded, tableType] = await this.verifyLocalType(code, table, block, "table");
+        if (!abiLoaded) {
+            return null;
+        }
+        return this.abieos.hexToJson(code, tableType, value);
+    }
+
+    /**
+     * Resolves a contract_row_kv delta with the contract's ABI saved for `block_num`, or the head ABI when none is
+     * saved: the table whose table_id matches, its key, and its value, all from that one ABI version. Sets
+     * `table`, `kv_key`, `scope`, `primary_key` and `data` on `payload` as far as they resolve.
+     */
+    async resolveKvRow(payload, block_num: number) {
+        let kvTable = null;
+        let savedAbi = await this.fetchAbiHexAtBlockElastic(payload.code, block_num, true);
+        if (!savedAbi) {
+            savedAbi = await this.getAbiFromHeadBlock(payload.code);
+        }
+        if (savedAbi && savedAbi.abi) {
+            const abiObj = typeof savedAbi.abi === 'string' ? JSON.parse(savedAbi.abi) : savedAbi.abi;
+            if (abiObj.tables && payload.table_id !== undefined) {
+                kvTable = abiObj.tables.find(t => t.table_id === payload.table_id) || null;
+            }
+
+            if (kvTable) {
+                // Setting `table` is required for the *:accounts and other
+                // table-routed handlers in processTableDelta() to fire.
+                payload['table'] = kvTable.name;
+
+                // Decode the full primary key — for scoped tables this is
+                // [scope:8B BE][pk encoded] and the leading field will be
+                // 'scope'. We expose the leading field as `primary_key` for
+                // index compatibility with the legacy contract_row path.
+                const keyHex = payload.key || '';
+                if (keyHex.length > 0 && kvTable.key_names && kvTable.key_names.length > 0) {
+                    try {
+                        const keyData = this.decodeBEKey(keyHex, kvTable.key_names, kvTable.key_types);
+                        payload['kv_key'] = keyData;
+                        // For scoped tables key_names[0] === 'scope'; mirror
+                        // it into payload.scope so handlers that index by
+                        // scope (e.g. *:accounts → ES doc.scope) keep working
+                        // identically to the legacy contract_row path.
+                        if (kvTable.key_names[0] === 'scope' && keyData['scope'] !== undefined) {
+                            payload['scope'] = String(keyData['scope']);
+                            // primary_key is the next field after scope.
+                            if (kvTable.key_names.length > 1) {
+                                const pkField = kvTable.key_names[1];
+                                if (keyData[pkField] !== undefined) {
+                                    payload['primary_key'] = String(keyData[pkField]);
+                                }
+                            }
+                        } else {
+                            // Unscoped table: first field is the primary key.
+                            const firstField = kvTable.key_names[0];
+                            if (keyData[firstField] !== undefined) {
+                                payload['primary_key'] = String(keyData[firstField]);
+                            }
+                        }
+                    } catch (e) {
+                        debugLog('BE key decode failed:', e);
+                    }
+                }
+
+                // Deserialize value using the table's struct type. Stored
+                // in `data` to match the legacy contract_row layout that
+                // downstream handlers (e.g. *:accounts) read from.
+                try {
+                    const data = await this.decodeKvRowValue(payload.code, kvTable.name, payload.value, block_num,
+                        savedAbi.block);
+                    if (data) {
+                        payload['data'] = data;
+                        delete payload.value;
+                    }
+                } catch (e) {
+                    debugLog('KV value deserialization failed:', e);
+                }
+            }
+        }
+    }
+
     async getAbiFromHeadBlock(code) {
         let _abi;
         try {
@@ -811,12 +922,14 @@ export default class MainDSWorker extends HyperionWorker {
 
     async getContractAtBlock(accountName: string, block_num: number, check_action?: string) {
         let savedAbi, abi;
+        let abiBlock: number | undefined;
         savedAbi = await this.fetchAbiHexAtBlockElastic(accountName, block_num, true);
         if (savedAbi === null || (savedAbi.actions && !savedAbi.actions.includes(check_action))) {
             savedAbi = await this.getAbiFromHeadBlock(accountName);
             if (!savedAbi) return [null, null];
             abi = savedAbi.abi;
         } else {
+            abiBlock = savedAbi.block;
             try {
                 abi = JSON.parse(savedAbi.abi);
             } catch (e) {
@@ -860,7 +973,9 @@ export default class MainDSWorker extends HyperionWorker {
         if (check_action) {
             if (actions.has(check_action)) {
                 try {
-                    this.abieos.loadAbi(accountName, JSON.stringify(abi));
+                    if (this.abieos.loadAbi(accountName, JSON.stringify(abi))) {
+                        this.setAbiVersion(accountName, abiBlock);
+                    }
                 } catch (e) {
                     hLog(e);
                 }
@@ -1356,7 +1471,9 @@ export default class MainDSWorker extends HyperionWorker {
                     if (process.env['live_mode'] === 'true') {
                         hLog('Abi changed during live mode, updating local version...');
                         const abi_update_status = this.abieos.loadAbiHex(account['name'], abiHex);
-                        if (!abi_update_status) {
+                        if (abi_update_status) {
+                            this.setAbiVersion(account['name'], block_num);
+                        } else {
                             hLog(`Reload status: ${abi_update_status}`);
                         }
                     }
@@ -1592,69 +1709,8 @@ export default class MainDSWorker extends HyperionWorker {
                 payload['block_num'] = block_num;
                 payload['block_id'] = block_id;
 
-                // Resolve the table_def whose table_id matches the payload's.
-                let kvTable = null;
                 try {
-                    let savedAbi = await this.fetchAbiHexAtBlockElastic(payload.code, block_num, true);
-                    if (!savedAbi) {
-                        savedAbi = await this.getAbiFromHeadBlock(payload.code);
-                    }
-                    if (savedAbi && savedAbi.abi) {
-                        const abiObj = typeof savedAbi.abi === 'string' ? JSON.parse(savedAbi.abi) : savedAbi.abi;
-                        if (abiObj.tables && payload.table_id !== undefined) {
-                            kvTable = abiObj.tables.find(t => t.table_id === payload.table_id) || null;
-                        }
-
-                        if (kvTable) {
-                            // Setting `table` is required for the *:accounts and other
-                            // table-routed handlers in processTableDelta() to fire.
-                            payload['table'] = kvTable.name;
-
-                            // Decode the full primary key — for scoped tables this is
-                            // [scope:8B BE][pk encoded] and the leading field will be
-                            // 'scope'. We expose the leading field as `primary_key` for
-                            // index compatibility with the legacy contract_row path.
-                            const keyHex = payload.key || '';
-                            if (keyHex.length > 0 && kvTable.key_names && kvTable.key_names.length > 0) {
-                                try {
-                                    const keyData = this.decodeBEKey(keyHex, kvTable.key_names, kvTable.key_types);
-                                    payload['kv_key'] = keyData;
-                                    // For scoped tables key_names[0] === 'scope'; mirror
-                                    // it into payload.scope so handlers that index by
-                                    // scope (e.g. *:accounts → ES doc.scope) keep working
-                                    // identically to the legacy contract_row path.
-                                    if (kvTable.key_names[0] === 'scope' && keyData['scope'] !== undefined) {
-                                        payload['scope'] = String(keyData['scope']);
-                                        // primary_key is the next field after scope.
-                                        if (kvTable.key_names.length > 1) {
-                                            const pkField = kvTable.key_names[1];
-                                            if (keyData[pkField] !== undefined) {
-                                                payload['primary_key'] = String(keyData[pkField]);
-                                            }
-                                        }
-                                    } else {
-                                        // Unscoped table: first field is the primary key.
-                                        const firstField = kvTable.key_names[0];
-                                        if (keyData[firstField] !== undefined) {
-                                            payload['primary_key'] = String(keyData[firstField]);
-                                        }
-                                    }
-                                } catch (e) {
-                                    debugLog('BE key decode failed:', e);
-                                }
-                            }
-
-                            // Deserialize value using the table's struct type. Stored
-                            // in `data` to match the legacy contract_row layout that
-                            // downstream handlers (e.g. *:accounts) read from.
-                            try {
-                                payload['data'] = this.abieos.hexToJson(payload.code, kvTable.type, payload.value);
-                                delete payload.value;
-                            } catch (e) {
-                                debugLog('KV value deserialization failed:', e);
-                            }
-                        }
-                    }
+                    await this.resolveKvRow(payload, block_num);
                 } catch (e) {
                     debugLog('KV ABI resolution failed:', e);
                 }

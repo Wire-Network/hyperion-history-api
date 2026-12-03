@@ -38,6 +38,8 @@ export abstract class HyperionWorker {
     filters: Filters;
 
     failedAbiMap: Map<string, Set<number>> = new Map();
+    /** Block of the saved ABI version abieos holds for each contract; absent when it holds none or the head ABI. */
+    abiVersions: Map<string, number> = new Map();
     protected abieos = Abieos.getInstance();
 
     protected constructor() {
@@ -238,10 +240,23 @@ export abstract class HyperionWorker {
                     this.failedAbiMap.set(contract, new Set([block_num]));
                 }
             } else {
+                this.setAbiVersion(contract, block_num);
                 this.removeFromFailed(contract);
             }
         }
         return _status;
+    }
+
+    /**
+     * Records that abieos now holds the saved ABI version of `contract` set at `block`. Pass undefined when the
+     * loaded ABI is not a saved version (the head ABI), so the next block-selected lookup reloads.
+     */
+    setAbiVersion(contract: string, block: number | undefined) {
+        if (block === undefined || block === null) {
+            this.abiVersions.delete(contract);
+        } else {
+            this.abiVersions.set(contract, block);
+        }
     }
 
     removeFromFailed(contract) {
@@ -280,6 +295,7 @@ export abstract class HyperionWorker {
                         this.failedAbiMap.set(contract, new Set([-1]));
                     }
                 } else {
+                    this.setAbiVersion(contract, undefined);
                     this.removeFromFailed(contract);
                 }
             } else {
